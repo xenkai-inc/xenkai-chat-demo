@@ -15,7 +15,7 @@ pages_build_output_dir = "dist"
 #   - 機密値（SUPABASE_SECRET_KEY / CF_ACCESS_AUD）は Dashboard secret で管理（コミットしない）
 # 注意: [vars] と Dashboard の同名 env は conflict（Binding name already in use）するため、
 #       公開値は wrangler.toml のみ / 機密値は Dashboard のみ、と排他的に分ける。
-# ローカル開発時は apps/chat/.dev.vars に SUPABASE_SECRET_KEY / CF_ACCESS_AUD を記述（.gitignore 済み）
+# ローカル開発時は .dev.vars（リポジトリルート）に SUPABASE_SECRET_KEY / CF_ACCESS_AUD を記述（.gitignore 済み）
 [vars]
 SUPABASE_URL = "https://jzrqdnugzdlgclxcoufo.supabase.co"
 CF_ACCESS_TEAM_DOMAIN = "xenkai"

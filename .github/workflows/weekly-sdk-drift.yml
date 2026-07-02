@@ -1,0 +1,32 @@
+name: Weekly SDK drift check
+
+on:
+  schedule:
+    - cron: "0 0 * * 1" # 毎週月曜 09:00 JST (00:00 UTC)
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install latest @xenkai-inc SDKs
+        run: npm install @xenkai-inc/llm@latest @xenkai-inc/cf-access@latest
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm run test
