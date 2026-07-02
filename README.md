@@ -36,7 +36,7 @@ Pages Functions は `wrangler.toml` の `[vars]` セクションに公開 URL �
 | `SUPABASE_SECRET_KEY` | 機密（Service Role Key） | Dashboard secret / `.dev.vars`（コミット不可） |
 | `CF_ACCESS_AUD` | 機密（Cloudflare Access Application AUD） | Dashboard secret / `.dev.vars`（コミット不可） |
 
-ローカル開発時は `apps/chat/.dev.vars`（`.gitignore` 済み）に機密値を記述する:
+ローカル開発時はリポジトリルートの `.dev.vars`（`.gitignore` 済み）に機密値を記述する:
 
 ```
 SUPABASE_SECRET_KEY=<your-service-role-key>
@@ -54,33 +54,23 @@ wrangler pages secret put SUPABASE_SECRET_KEY --project-name=xenkai-chat
 wrangler pages secret put CF_ACCESS_AUD --project-name=xenkai-chat
 ```
 
-## Cloudflare Pages 初回デプロイ手順
+## Cloudflare Pages デプロイ手順
 
-### 1. Dashboard で production branch を事前設定（重要）
+本リポは既存の Pages プロジェクト `xenkai-chat`（chat.xenkai.jp）へ Direct Upload でデプロイする（monorepo 時代に作成済みのプロジェクト・カスタムドメイン・Dashboard secret をそのまま利用）。
 
-T0327 の学びより、**デプロイ前に必ず** Cloudflare Dashboard で設定する。
+### 1. Dashboard の production branch 設定（設定済み・参考）
 
-1. Cloudflare Dashboard > Pages > `xenkai-chat` プロジェクトを開く
-2. **Settings > Builds & deployments > Production branch** を `main` に設定
-3. Save
+Cloudflare Dashboard > Pages > `xenkai-chat` > **Settings > Builds & deployments > Production branch** = `main`（T0327 の学びによる3重防御の1つ。新環境に複製する場合はデプロイ前に必ず設定）。
 
-### 2. 初回プロジェクト作成 & デプロイ
+### 2. デプロイ（package.json の deploy script）
 
 ```bash
-cd ~/develop/xenkai-citizen-dev-platform/apps/chat
-npm run build
-npx wrangler pages deploy dist --project-name=xenkai-chat --branch=main
-```
-
-プロンプトが表示された場合は `main` を入力する（Cloudflare Pages production branch 3重防御: §6 Step 5）。
-
-### 3. 以降のデプロイ（package.json の deploy script）
-
-```bash
-cd apps/chat
+cd ~/develop/xenkai-chat-demo
 npm run deploy
 # = npm run build && wrangler pages deploy dist --project-name=xenkai-chat --branch=main
 ```
+
+プロンプトが表示された場合は `main` を入力する（production branch 3重防御）。
 
 ## DNS 設定（chat.xenkai.jp）
 
