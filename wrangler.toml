@@ -1,0 +1,21 @@
+name = "xenkai-chat"
+compatibility_date = "2026-06-01"
+# nodejs_compat: Pages Functions の lib/db.ts が @supabase/supabase-js（Node.js API 依存）を使うため必須。
+# Worker（llm-proxy）と同じ flag。欠落すると Functions が runtime で 500 になる。
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "dist"
+
+# Cloudflare Pages production branch の明示設定（T0327 学び: 3重防御）
+# 1. このファイルで設定
+# 2. deploy script で --branch=main を明示（package.json）
+# 3. Cloudflare Dashboard で事前に production branch を main に設定（README 参照）
+
+# 環境変数の管理方針（Worker llm-proxy と同じパターン）:
+#   - 公開値（SUPABASE_URL / CF_ACCESS_TEAM_DOMAIN）は [vars] に記述（source of truth、コミット可）
+#   - 機密値（SUPABASE_SECRET_KEY / CF_ACCESS_AUD）は Dashboard secret で管理（コミットしない）
+# 注意: [vars] と Dashboard の同名 env は conflict（Binding name already in use）するため、
+#       公開値は wrangler.toml のみ / 機密値は Dashboard のみ、と排他的に分ける。
+# ローカル開発時は apps/chat/.dev.vars に SUPABASE_SECRET_KEY / CF_ACCESS_AUD を記述（.gitignore 済み）
+[vars]
+SUPABASE_URL = "https://jzrqdnugzdlgclxcoufo.supabase.co"
+CF_ACCESS_TEAM_DOMAIN = "xenkai"
