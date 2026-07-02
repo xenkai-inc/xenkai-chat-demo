@@ -28,6 +28,13 @@
  * エラーハンドリング（spec §4.3）:
  *   - HTTP エラーは ErrorToast で画面上部に表示
  *   - 認証エラー（401/403）は再ログイン誘導（window.location.reload）
+ *
+ * セッション履歴の復元（T0351 Step 4）:
+ *   - mount 時、sessionId prop があれば GET /api/sessions/:id で履歴を fetch し、
+ *     system 行を filter して messages state に注入する。
+ *   - 404（不存在 / 他人所有）は onSessionNotFound で親に通知し新規チャットへ fallback。
+ *   - 401/403 は再ログイン誘導、500・ネットワークエラーは再試行トースト（サイレント禁止）。
+ *   - 送信時は直近 100 件にスライスして送る（基盤 API の messages ≤ 100 制限、INV-4）。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -36,15 +43,22 @@ import { MODELS, DEFAULT_MODEL_ID, isModelId } from '@xenkai-inc/llm';
 import { type ChatMessage, MessageList } from './MessageList.js';
 import { saveModel } from './ModelSelector.js';
 import { ErrorToast, useToast, getErrorMessage, isAuthError } from './ErrorToast.js';
+import { fetchSession, ApiError } from '../lib/api.js';
+
+// 基盤 API の messages 上限（citizen-developer-guide §6 / chat.ts W-4）。
+// 復元済みセッションへの追加送信で 400 を踏まないよう、送信直前に直近 N 件へスライスする（INV-4）。
+const MAX_SEND_MESSAGES = 100;
 
 interface ChatInterfaceProps {
   sessionId: string | undefined;
   onSessionCreated?: (sessionId: string) => void;
+  /** GET /api/sessions/:id が 404 を返した場合に呼ばれる（不存在 or 他人所有）。 */
+  onSessionNotFound?: (sessionId: string) => void;
 }
 
 type StreamStatus = 'idle' | 'submitted' | 'streaming' | 'error';
 
-export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProps) {
+export function ChatInterface({ sessionId, onSessionCreated, onSessionNotFound }: ChatInterfaceProps) {
   const [model, setModel] = useState<ModelId>(() => {
     try {
       const saved = localStorage.getItem('xenkai-chat-model');
@@ -56,6 +70,8 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [status, setStatus] = useState<StreamStatus>('idle');
   const [inputText, setInputText] = useState('');
+  // mount 時の履歴復元 fetch 中かどうか（sessionId が無ければ最初から false）
+  const [isLoadingHistory, setIsLoadingHistory] = useState(() => sessionId !== undefined);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -78,6 +94,98 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
   useEffect(() => {
     sessionIdRef.current = sessionId;
   }, [sessionId]);
+
+  // onSessionNotFound を ref 経由で保持（履歴 fetch クロージャから参照するため）
+  const onSessionNotFoundRef = useRef(onSessionNotFound);
+  useEffect(() => {
+    onSessionNotFoundRef.current = onSessionNotFound;
+  }, [onSessionNotFound]);
+
+  // 履歴 fetch 専用の AbortController（送信用 abortControllerRef とは別管理）
+  const historyAbortControllerRef = useRef<AbortController | null>(null);
+
+  const loadHistory = useCallback((targetSessionId: string) => {
+    historyAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortControllerRef.current = controller;
+    setIsLoadingHistory(true);
+
+    (async () => {
+      try {
+        const detail = await fetchSession(targetSessionId, controller.signal);
+        if (controller.signal.aborted) return;
+
+        // system 行を filter して ChatMessage に変換（INV-4: system ロール不可）
+        const restored: ChatMessage[] = detail.messages
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => ({
+            id: m.id,
+            role: m.role as 'user' | 'assistant',
+            content: m.content,
+          }));
+
+        setMessages(restored);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+
+        if (err instanceof ApiError && err.status === 404) {
+          // 不存在 or 他人所有 → 新規チャットへ fallback + 通知
+          onSessionNotFoundRef.current?.(targetSessionId);
+          addToast({
+            type: 'error',
+            message: 'このチャットは見つかりませんでした。新規チャットを開始します。',
+          });
+          return;
+        }
+
+        if (err instanceof ApiError && isAuthError(err.status)) {
+          addToast({
+            type: 'error',
+            message: '認証エラーが発生しました。ページを再読み込みしてログインし直してください。',
+            retryLabel: '再ログイン',
+            onRetry: () => window.location.reload(),
+          });
+          return;
+        }
+
+        // 500・ネットワークエラー等: サイレント禁止（空チャットに見える誤認を防ぐ）
+        console.error('[ChatInterface] history fetch failed:', err);
+        addToast({
+          type: 'error',
+          message: '会話履歴の読み込みに失敗しました。',
+          retryLabel: '再試行',
+          onRetry: () => loadHistory(targetSessionId),
+        });
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsLoadingHistory(false);
+        }
+      }
+    })();
+  // addToast は useToast 内で毎回新しい参照になるため deps に含めない
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // セッション履歴の復元（mount 時 1 回。ChatInterface は key={sessionId ?? 'new'} で
+  // セッション切替のたびに re-mount されるため、これは「セッション毎に 1 回」と等価）。
+  useEffect(() => {
+    if (sessionId === undefined) {
+      setIsLoadingHistory(false);
+      return;
+    }
+    loadHistory(sessionId);
+  // mount 時（sessionId 確定時）1 回のみ実行する意図。loadHistory は再生成されないため安全。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // unmount 時、ストリーミング中の送信 fetch と履歴 fetch を中断する
+  // （セッション切替で detached fetch が流れ続ける既存問題の解消）
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      historyAbortControllerRef.current?.abort();
+    };
+  }, []);
 
   const isStreaming = status === 'streaming';
   const isSubmitting = status === 'submitted' || isStreaming;
@@ -120,6 +228,10 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
     // userMsg 追加前の状態を snapshot として使う
     const currentMessages = messagesRef.current;
 
+    // 復元済みセッションで長大化した履歴を再送すると基盤 API の messages ≤ 100 制限（W-4）で
+    // 400 になるため、直近 MAX_SEND_MESSAGES 件にスライスして送る（INV-4、AC-7）。
+    const messagesToSend = [...currentMessages, userMsg].slice(-MAX_SEND_MESSAGES);
+
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -129,7 +241,7 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
         signal: abortController.signal,
         body: JSON.stringify({
           // UIMessage 互換形式（Pages Functions の convertToModelMessages で変換）
-          messages: [...currentMessages, userMsg].map(m => ({
+          messages: messagesToSend.map(m => ({
             id: m.id,
             role: m.role,
             parts: [{ type: 'text', text: m.content }],
@@ -190,7 +302,7 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
 
         buffer += decoder.decode(value, { stream: true });
 
-        // \n\n 区切りで SSE イベントを分割
+        // \n 区切りで行に分割し、末尾の未完成行は buffer に戻す（次 chunk で継続処理）
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
 
@@ -289,10 +401,10 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
     (e?: React.FormEvent) => {
       e?.preventDefault();
       const text = inputText.trim();
-      if (!text || isSubmitting) return;
+      if (!text || isSubmitting || isLoadingHistory) return;
       void sendMessage(text);
     },
-    [inputText, isSubmitting, sendMessage],
+    [inputText, isSubmitting, isLoadingHistory, sendMessage],
   );
 
   const handleKeyDown = useCallback(
@@ -311,12 +423,23 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
     setModel(newModel);
   }, []);
 
+  // 履歴復元ロード中は送信・モデル変更を disable する（AC-4）
+  const isInputDisabled = isSubmitting || isLoadingHistory;
+
   return (
     <>
       <ErrorToast toasts={toasts} onDismiss={dismissToast} />
 
       <div className="chat-main">
-        <MessageList messages={messages} isStreaming={isStreaming} />
+        {isLoadingHistory ? (
+          <div className="message-list message-list--empty" role="log" aria-label="チャット履歴" aria-busy="true">
+            <div className="message-list__empty">
+              <p className="message-list__empty-title">読み込み中...</p>
+            </div>
+          </div>
+        ) : (
+          <MessageList messages={messages} isStreaming={isStreaming} />
+        )}
 
         <div className="chat-input-area">
           {/* モデル選択（スマホ対応のためインライン配置） */}
@@ -328,7 +451,7 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
               id="chat-model-select"
               value={model}
               onChange={handleModelChange}
-              disabled={isSubmitting}
+              disabled={isInputDisabled}
               aria-label="LLM モデルを選択"
               style={{
                 fontSize: '0.8rem',
@@ -356,7 +479,7 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder="メッセージを入力（Enter で送信、Shift+Enter で改行）"
-              disabled={isSubmitting}
+              disabled={isInputDisabled}
               rows={1}
               aria-label="メッセージ入力欄"
               aria-multiline="true"
@@ -374,7 +497,7 @@ export function ChatInterface({ sessionId, onSessionCreated }: ChatInterfaceProp
               <button
                 type="submit"
                 className="chat-send-btn"
-                disabled={!inputText.trim() || isSubmitting}
+                disabled={!inputText.trim() || isInputDisabled}
                 aria-label="送信"
               >
                 ↑
