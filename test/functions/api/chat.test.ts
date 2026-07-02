@@ -8,6 +8,10 @@
  *   - W-4: messages 数超過 → 400
  *   - W-4: message content 長さ超過 → 413
  *   - JWT 欠落 → 401
+ *   - T0351 BUG-1: v7 UIMessage SSE（text-delta の delta）から assistant text を組み立てて insertMessages に渡す
+ *     （chunk 分断ケース含む）
+ *   - T0351 BUG-2: 新規セッション作成時は X-Session-Id ヘッダが付く、既存セッション時は付かない
+ *   - T0351 Step 3: 新規セッション作成時にタイトル生成結果が createSession に渡る
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -42,14 +46,18 @@ vi.mock('../../../functions/lib/db.js', () => ({
 }));
 
 // @xenkai-inc/llm をモック
+// stream は module scope の共有 vi.fn() にして、テストごとに mockResolvedValueOnce で
+// ストリーム内容（v7 SSE fixture 等）を差し替えられるようにする
+const mockLlmStream = vi.fn().mockResolvedValue(
+  new Response('data: {"type":"done"}\n\n', {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  }),
+);
+
 vi.mock('@xenkai-inc/llm', () => ({
   XenkaiLLM: class XenkaiLLM {
-    stream = vi.fn().mockResolvedValue(
-      new Response('data: {"type":"done"}\n\n', {
-        status: 200,
-        headers: { 'Content-Type': 'text/event-stream' },
-      }),
-    );
+    stream = mockLlmStream;
   },
   XenkaiLLMError: class XenkaiLLMError extends Error {
     status: number;
@@ -90,6 +98,7 @@ const mockEnv = {
 };
 
 // テスト用 PagesFunction コンテキスト作成ヘルパー
+// waitUntilPromises を呼び出し側に公開し、非同期の保存処理（savePromise）を待機できるようにする
 function makeContext(body: unknown, jwtToken = 'valid-jwt') {
   const waitUntilPromises: Promise<unknown>[] = [];
   const request = new Request('https://chat.xenkai.jp/api/chat', {
@@ -101,7 +110,7 @@ function makeContext(body: unknown, jwtToken = 'valid-jwt') {
     body: JSON.stringify(body),
   });
 
-  return {
+  const ctx = {
     request,
     env: mockEnv,
     waitUntil: (p: Promise<unknown>) => waitUntilPromises.push(p),
@@ -111,6 +120,8 @@ function makeContext(body: unknown, jwtToken = 'valid-jwt') {
     functionPath: '/api/chat',
     pluginArgs: undefined,
   } as unknown as Parameters<typeof onRequestPost>[0];
+
+  return { ctx, waitUntilPromises };
 }
 
 beforeEach(() => {
@@ -125,7 +136,7 @@ describe('POST /api/chat', () => {
       // getSession が null を返す = 他人の sessionId or 存在しない
       mockGetSession.mockResolvedValueOnce(null);
 
-      const ctx = makeContext({
+      const { ctx } = makeContext({
         messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
         sessionId: 'other-users-session-id',
       });
@@ -160,7 +171,7 @@ describe('POST /api/chat', () => {
         messages: [],
       });
 
-      const ctx = makeContext({
+      const { ctx } = makeContext({
         messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
         sessionId: 'my-session-id',
       });
@@ -183,7 +194,7 @@ describe('POST /api/chat', () => {
       mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
       mockCreateSession.mockResolvedValueOnce('new-session-id');
 
-      const ctx = makeContext({
+      const { ctx } = makeContext({
         messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
         // sessionId なし
       });
@@ -195,6 +206,7 @@ describe('POST /api/chat', () => {
         mockEnv,
         testEmail,
         'claude-sonnet-4-6',
+        'Hello',
       );
     });
   });
@@ -210,7 +222,7 @@ describe('POST /api/chat', () => {
         parts: [{ type: 'text', text: 'x' }],
       }));
 
-      const ctx = makeContext({ messages });
+      const { ctx } = makeContext({ messages });
       const res = await onRequestPost(ctx);
 
       expect(res.status).toBe(400);
@@ -222,7 +234,7 @@ describe('POST /api/chat', () => {
       mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
 
       const longContent = 'a'.repeat(32001);
-      const ctx = makeContext({
+      const { ctx } = makeContext({
         messages: [{
           role: 'user',
           content: longContent,
@@ -260,6 +272,225 @@ describe('POST /api/chat', () => {
 
       const res = await onRequestPost(ctx);
       expect(res.status).toBe(401);
+    });
+  });
+
+  describe('T0351 BUG-1: v7 UIMessage SSE パース', () => {
+    /**
+     * 指定した文字列チャンクの配列を、そのままの分割単位で ReadableStream<Uint8Array> に変換する。
+     * chunk 境界を明示的に制御して SSE の行跨ぎ（分断）ケースを再現するために使う。
+     */
+    function makeChunkedStream(chunks: string[]): ReadableStream<Uint8Array> {
+      const encoder = new TextEncoder();
+      let index = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (index >= chunks.length) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(encoder.encode(chunks[index]));
+          index += 1;
+        },
+      });
+    }
+
+    it('text-start/text-delta(複数)/text-end/finish から assistant text を組み立てて insertMessages に渡す', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      mockCreateSession.mockResolvedValueOnce('new-session-id');
+
+      const sseBody =
+        'data: {"type":"start"}\n\n' +
+        'data: {"type":"text-start","id":"t1"}\n\n' +
+        'data: {"type":"text-delta","id":"t1","delta":"Hello"}\n\n' +
+        'data: {"type":"text-delta","id":"t1","delta":", "}\n\n' +
+        'data: {"type":"text-delta","id":"t1","delta":"world!"}\n\n' +
+        'data: {"type":"text-end","id":"t1"}\n\n' +
+        'data: {"type":"finish"}\n\n';
+
+      mockLlmStream.mockResolvedValueOnce(
+        new Response(makeChunkedStream([sseBody]), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const { ctx, waitUntilPromises } = makeContext({
+        messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
+      });
+
+      const res = await onRequestPost(ctx);
+      // フロントへの pass-through body を消費しきる（tee のもう片方を進めるため）
+      await res.text();
+      await Promise.all(waitUntilPromises);
+
+      expect(db.insertMessages).toHaveBeenCalledWith(
+        mockEnv,
+        testEmail,
+        'new-session-id',
+        [
+          { role: 'user', content: 'Hello' },
+          { role: 'assistant', content: 'Hello, world!', model: 'claude-sonnet-4-6' },
+        ],
+      );
+    });
+
+    it('text-delta 以外の type イベントは assistantText に混入しない（negative case）', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      mockCreateSession.mockResolvedValueOnce('new-session-id-negative');
+
+      // start/text-start/text-end/finish-step/finish/error 相当のフィールドを持つイベントを混ぜる。
+      // "delta" 以外のテキストらしきフィールド（例: error, id）が誤って連結されないことを確認する。
+      const sseBody =
+        'data: {"type":"start"}\n\n' +
+        'data: {"type":"start-step"}\n\n' +
+        'data: {"type":"text-start","id":"IGNORE_ME"}\n\n' +
+        'data: {"type":"text-delta","id":"t1","delta":"OnlyThis"}\n\n' +
+        'data: {"type":"text-end","id":"IGNORE_ME_TOO"}\n\n' +
+        'data: {"type":"finish-step"}\n\n' +
+        'data: {"type":"finish"}\n\n';
+
+      mockLlmStream.mockResolvedValueOnce(
+        new Response(makeChunkedStream([sseBody]), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const { ctx, waitUntilPromises } = makeContext({
+        messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
+      });
+
+      const res = await onRequestPost(ctx);
+      await res.text();
+      await Promise.all(waitUntilPromises);
+
+      expect(db.insertMessages).toHaveBeenCalledWith(
+        mockEnv,
+        testEmail,
+        'new-session-id-negative',
+        [
+          { role: 'user', content: 'Hello' },
+          // "IGNORE_ME" 等の id フィールド値が混入せず、text-delta の delta のみが採用されている
+          { role: 'assistant', content: 'OnlyThis', model: 'claude-sonnet-4-6' },
+        ],
+      );
+    });
+
+    it('SSE の "data: {...}" 行が chunk 境界で分断されても正しく組み立てる', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      mockCreateSession.mockResolvedValueOnce('new-session-id-2');
+
+      // 1つの text-delta イベントを chunk 境界で分断する
+      const chunks = [
+        'data: {"type":"text-start","id":"t1"}\n\n' + 'data: {"type":"text-de',
+        'lta","id":"t1","delta":"Hel',
+        'lo"}\n\n' + 'data: {"type":"text-delta","id":"t1","delta":" world"}\n\n',
+        'data: {"type":"text-end","id":"t1"}\n\ndata: {"type":"finish"}\n\n',
+      ];
+
+      mockLlmStream.mockResolvedValueOnce(
+        new Response(makeChunkedStream(chunks), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const { ctx, waitUntilPromises } = makeContext({
+        messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
+      });
+
+      const res = await onRequestPost(ctx);
+      await res.text();
+      await Promise.all(waitUntilPromises);
+
+      expect(db.insertMessages).toHaveBeenCalledWith(
+        mockEnv,
+        testEmail,
+        'new-session-id-2',
+        [
+          { role: 'user', content: 'Hello' },
+          { role: 'assistant', content: 'Hello world', model: 'claude-sonnet-4-6' },
+        ],
+      );
+    });
+  });
+
+  describe('T0351 BUG-2: X-Session-Id ヘッダ', () => {
+    it('新規セッション作成時はレスポンスに X-Session-Id ヘッダが付く', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      mockCreateSession.mockResolvedValueOnce('brand-new-session-id');
+      mockLlmStream.mockResolvedValueOnce(
+        new Response('data: {"type":"finish"}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const { ctx, waitUntilPromises } = makeContext({
+        messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
+        // sessionId なし = 新規作成
+      });
+
+      const res = await onRequestPost(ctx);
+      await res.text();
+      await Promise.all(waitUntilPromises);
+
+      expect(res.headers.get('X-Session-Id')).toBe('brand-new-session-id');
+    });
+
+    it('既存セッション継続時は X-Session-Id ヘッダが付かない', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      mockGetSession.mockResolvedValueOnce({
+        session: {
+          id: 'existing-session-id',
+          title: 'Test',
+          defaultModel: 'claude-sonnet-4-6',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        messages: [],
+      });
+      mockLlmStream.mockResolvedValueOnce(
+        new Response('data: {"type":"finish"}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+      const { ctx, waitUntilPromises } = makeContext({
+        messages: [{ role: 'user', content: 'Hello', id: 'msg1', parts: [{ type: 'text', text: 'Hello' }] }],
+        sessionId: 'existing-session-id',
+      });
+
+      const res = await onRequestPost(ctx);
+      await res.text();
+      await Promise.all(waitUntilPromises);
+
+      expect(res.headers.get('X-Session-Id')).toBeNull();
+    });
+  });
+
+  describe('T0351 Step 3: タイトル自動生成', () => {
+    it('新規セッション作成時、最後の user メッセージから生成したタイトルが createSession に渡る', async () => {
+      mockExtractVerifiedEmail.mockResolvedValueOnce(testEmail);
+      vi.mocked(await import('ai')).convertToModelMessages.mockResolvedValueOnce([
+        { role: 'user', content: '  今日の天気は？\n\n明日は？  ' },
+      ] as never);
+      mockCreateSession.mockResolvedValueOnce('titled-session-id');
+
+      const { ctx } = makeContext({
+        messages: [{ role: 'user', content: '今日の天気は？', id: 'msg1', parts: [{ type: 'text', text: '今日の天気は？' }] }],
+      });
+
+      await onRequestPost(ctx);
+
+      expect(mockCreateSession).toHaveBeenCalledWith(
+        mockEnv,
+        testEmail,
+        'claude-sonnet-4-6',
+        '今日の天気は？ 明日は？',
+      );
     });
   });
 });

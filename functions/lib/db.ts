@@ -203,12 +203,14 @@ export async function getSession(
  * 新規チャットセッションを作成する
  *
  * @param userEmail - extractVerifiedEmail() 経由で取得した VerifiedUserEmail（G2 必須）
+ * @param title - セッションタイトル（省略時は 'New Chat'。後方互換のため省略可能）
  * @returns 作成されたセッション ID
  */
 export async function createSession(
   env: DbEnv,
   userEmail: VerifiedUserEmail,
   model: ModelId = 'claude-sonnet-4-6',
+  title = 'New Chat',
 ): Promise<string> {
   const supabase = getClient(env);
 
@@ -216,7 +218,7 @@ export async function createSession(
     .from('chat_sessions')
     .insert({
       user_email: userEmail, // user_email 必須付与
-      title: 'New Chat',
+      title,
       default_model: model,
     })
     .select('id')
