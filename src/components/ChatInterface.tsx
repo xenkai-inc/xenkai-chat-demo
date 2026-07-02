@@ -166,8 +166,13 @@ export function ChatInterface({ sessionId, onSessionCreated, onSessionNotFound }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // セッション履歴の復元（mount 時 1 回。ChatInterface は key={sessionId ?? 'new'} で
-  // セッション切替のたびに re-mount されるため、これは「セッション毎に 1 回」と等価）。
+  // セッション履歴の復元（mount 時 1 回のみ）。
+  // App 側は ChatInterface を専用の chatKey で re-mount 制御しており、
+  // 既存セッションへの切替・新規チャット開始時のみ re-mount する
+  // （新規チャットの 1 通目送信で sessionId が undefined → uuid に変わる
+  //  onSessionCreated 経路では re-mount しない設計。regression fix 参照）。
+  // そのため依存配列を空にして「mount 時点の sessionId」だけを見ればよい
+  // （sessionId prop の事後変化を追って再 fetch する必要はない）。
   useEffect(() => {
     if (sessionId === undefined) {
       setIsLoadingHistory(false);
