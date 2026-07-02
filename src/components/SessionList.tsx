@@ -45,6 +45,11 @@ interface SessionListProps {
   onNewSession: () => void;
   /** セッション削除後に呼ぶコールバック（削除されたのがアクティブセッションなら新規へ） */
   onSessionDeleted?: (deletedId: string) => void;
+  /**
+   * 一覧の再取得トリガー（決定 G）。値が変化するたびに loadSessions を再実行する。
+   * 新規セッション作成時にサーバ生成タイトルをサイドバーへ反映するために使う。
+   */
+  refreshKey?: number;
 }
 
 export function SessionList({
@@ -52,6 +57,7 @@ export function SessionList({
   onSelectSession,
   onNewSession,
   onSessionDeleted,
+  refreshKey,
 }: SessionListProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [loading, setLoading] = useState(true);
@@ -71,7 +77,9 @@ export function SessionList({
 
   useEffect(() => {
     void loadSessions();
-  }, [loadSessions]);
+    // refreshKey は値の変化のみをトリガーに使う（決定 G）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadSessions, refreshKey]);
 
   // セッション削除
   const handleDelete = async (e: React.MouseEvent, sessionId: string) => {

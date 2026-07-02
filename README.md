@@ -4,6 +4,8 @@
 > これらの SDK は npmjs から認証なしで install できます（`npm install` のみで解決、GitHub Packages や社内 registry の設定は不要）。
 >
 > **注意**: `AUD` / team domain / Supabase 接続先は各アプリが自分の env で独立して持つものです。この demo に記載の値をコピペ流用しないでください（この demo 専用の値であり、他アプリで再利用すると認可・データの混線を招きます）。
+>
+> **注意（LLM 文脈の信頼モデル）**: この demo は LLM に送る会話文脈をクライアントが送信する `messages` 配列にそのまま信頼する割り切った設計です（サーバは DB から文脈を組み立て直さない）。参照実装としてのシンプルさを優先した判断であり、この demo の脅威モデル（社内メンバー限定・低リスク）では許容していますが、悪意あるクライアントが `messages` を改ざん・偽装して送ることは技術的に可能です。本番アプリでこのパターンを真似る場合は、履歴の改ざん・なりすましへの耐性（サーバ側での履歴検証や DB からの文脈再構成など）を別途検討してください。
 
 Cloudflare Pages + Pages Functions 構成のチャットアプリ。
 Vite + React のフロントに Pages Functions の `/api/chat` ハンドラが `@xenkai-inc/llm` SDK 経由で `llm.xenkai.jp` を呼び出す。
@@ -116,32 +118,37 @@ chat.xenkai.jp の Pages Functions が `llm.xenkai.jp` を Linked App Token で�
 4. メッセージを送信 → ストリーミング応答が返ること確認
    - Network タブで `/api/chat` の最初のレスポンスチャンクまでの時間が **3秒以内**（spec §2.2）
 5. モデルを切替（Claude / Gemini）して再送信 → 異なる応答が返ること確認
-6. サイドバーにセッションが追加されること確認
+6. サイドバーにセッションが追加され、タイトルが本文の先頭（初回 user メッセージ先頭 30 文字）から自動生成されていること確認
 7. ページをリロードして、前回のセッションが保持されること確認（localStorage）
+8. 1 往復（送信 → 応答）したセッションでページをリロード、またはサイドバーから別セッションを選択後に元のセッションを再選択 → それまでの会話（user + assistant 双方）が復元表示されること確認
+9. 復元したセッションに続けてメッセージを送信 → 過去の文脈を踏まえた応答が返ること確認（文脈継続）
 
 ## アーキテクチャ
 
 ```
 ブラウザ（chat.xenkai.jp）
-  React + useChat
-  └── POST /api/chat（同一オリジン）
+  React（自前 fetch + ReadableStream で AI SDK v7 UIMessage SSE を消費。useChat は不使用）
+  └── POST /api/chat, GET /api/sessions, GET /api/sessions/:id（同一オリジン）
         ↓
-Pages Functions /api/chat
-  Cf-Access-Jwt-Assertion を取得
+Pages Functions /api/chat, /api/sessions
+  Cf-Access-Jwt-Assertion を取得・検証（extractVerifiedEmail）
   @xenkai-inc/llm SDK で Worker を呼び出し
+  レスポンスを tee して assistant text を抽出し、自前 Supabase に履歴保存・読み出し
         ↓
 llm.xenkai.jp（Cloudflare Worker）
   Linked App Token 検証
   AI Gateway 経由で Claude/Gemini
-  Supabase に履歴保存
+  ステートレス（履歴は一切保持しない）
 ```
+
+履歴の永続化・読み出し・セッションタイトル生成は chat demo 自身の Pages Functions と自前 Supabase の責務であり、基盤 Worker（llm.xenkai.jp）は関与しない。「履歴を残したいアプリは自分の DB を自分で用意する」という基盤側の設計方針に沿った構成。
 
 ## 技術スタック
 
 | 層 | 使用技術 |
 |---|---|
-| フロント | TypeScript / Vite / React 18 |
-| チャット hooks | `@ai-sdk/react@^2.0.0` / `ai@^7.0.0` |
-| Pages Functions | TypeScript / `@xenkai-inc/llm` SDK |
+| フロント | TypeScript / Vite / React 18（`useChat` 不使用。`useState` + 自前 fetch + ReadableStream） |
+| ストリーミング形式 | `ai@^7.0.0` の UIMessage SSE（`text-delta` の `delta` フィールド）をサーバ・クライアント双方で自前 parse |
+| Pages Functions | TypeScript / `@xenkai-inc/llm` SDK / `@supabase/supabase-js`（履歴 R/W） |
 | スタイリング | 素の CSS（Tailwind 不使用） |
 | デプロイ | Cloudflare Pages |
